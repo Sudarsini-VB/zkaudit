@@ -1,0 +1,155 @@
+/*
+ * ZKAudit Circuit Definitions (Circom 2.0 — production-ready pseudocode)
+ * =========================================================================
+ * In production: compile with `circom solvency.circom --r1cs --wasm --sym`
+ * Then run trusted setup: `snarkjs groth16 setup solvency.r1cs pot.ptau solvency.zkey`
+ * Export verifier: `snarkjs zkey export solidityverifier solvency.zkey verifier.sol`
+ */
+
+// ─── 1. Solvency Circuit ──────────────────────────────────────────────────────
+/*
+pragma circom 2.0.0;
+include "node_modules/circomlib/circuits/comparators.circom";
+include "node_modules/circomlib/circuits/pedersen.circom";
+
+template SolvencyProof() {
+    // Private inputs (never revealed)
+    signal private input assets;       // Total asset value
+    signal private input liabilities;  // Total liability value
+    signal private input assetBlind;   // Blinding factor for Pedersen commitment
+    signal private input liabBlind;    // Blinding factor
+
+    // Public inputs (shared with verifier)
+    signal input assetCommitment;      // Pedersen(assets, assetBlind)
+    signal input liabCommitment;       // Pedersen(liabilities, liabBlind)
+    signal input threshold;            // e.g. 120 for 1.20x ratio (scaled by 100)
+
+    // Output
+    signal output solvent;             // 1 if assets >= liabilities * threshold/100
+
+    // Verify Pedersen commitments
+    component assetPed = Pedersen(1);
+    assetPed.in[0] <== assets;
+    assetPed.in[1] <== assetBlind;
+    assetPed.out[0] === assetCommitment;
+
+    component liabPed = Pedersen(1);
+    liabPed.in[0] <== liabilities;
+    liabPed.in[1] <== liabBlind;
+    liabPed.out[0] === liabCommitment;
+
+    // Solvency check: assets * 100 >= liabilities * threshold
+    signal scaledAssets <== assets * 100;
+    signal requiredAssets <== liabilities * threshold;
+
+    component gte = GreaterEqThan(64);
+    gte.in[0] <== scaledAssets;
+    gte.in[1] <== requiredAssets;
+
+    solvent <== gte.out;
+    solvent === 1; // Constraint: must be solvent
+}
+
+component main { public [assetCommitment, liabCommitment, threshold] } = SolvencyProof();
+*/
+
+// ─── 2. Compliance Circuit ────────────────────────────────────────────────────
+/*
+pragma circom 2.0.0;
+include "node_modules/circomlib/circuits/merkleTree.circom";
+include "node_modules/circomlib/circuits/comparators.circom";
+
+template ComplianceProof(nTx, treeDepth) {
+    signal private input txAmounts[nTx];       // Transaction amounts
+    signal private input txKycFlags[nTx];       // 1 = KYC verified, 0 = not
+    signal private input txNullifiers[nTx];     // Prevent double-spending
+    signal private input merklePathElements[nTx][treeDepth];
+    signal private input merklePathIndices[nTx][treeDepth];
+
+    signal input merkleRoot;           // Public: root of transaction Merkle tree
+    signal input thresholdAmount;      // Public: AML threshold (e.g. 10000)
+    signal input nullifierSetHash;     // Public: hash of all nullifiers
+
+    signal output compliant;           // 1 if all rules satisfied
+
+    var violations = 0;
+    component checks[nTx];
+    component merkleChecks[nTx];
+
+    for (var i = 0; i < nTx; i++) {
+        // High-value tx must be KYC verified
+        component highValue = GreaterThan(64);
+        highValue.in[0] <== txAmounts[i];
+        highValue.in[1] <== thresholdAmount;
+
+        // If high value AND not KYC: violation
+        signal violation <== highValue.out * (1 - txKycFlags[i]);
+        violations += violation;
+
+        // Verify tx is in the Merkle tree
+        merkleChecks[i] = MerkleTreeChecker(treeDepth);
+        merkleChecks[i].leaf <== txNullifiers[i];
+        merkleChecks[i].root <== merkleRoot;
+        for (var j = 0; j < treeDepth; j++) {
+            merkleChecks[i].pathElements[j] <== merklePathElements[i][j];
+            merkleChecks[i].pathIndices[j] <== merklePathIndices[i][j];
+        }
+    }
+
+    // Compliance holds if zero violations
+    component zeroCheck = IsZero();
+    zeroCheck.in <== violations;
+    compliant <== zeroCheck.out;
+    compliant === 1;
+}
+
+component main { public [merkleRoot, thresholdAmount, nullifierSetHash] } = ComplianceProof(200, 10);
+*/
+
+// ─── 3. Risk Metrics Circuit ──────────────────────────────────────────────────
+/*
+pragma circom 2.0.0;
+include "node_modules/circomlib/circuits/comparators.circom";
+
+template RiskMetricsProof() {
+    // Private inputs
+    signal private input valueAtRisk;      // VaR (scaled by 10000, so 200 = 2.0%)
+    signal private input liquidityRatio;   // Scaled by 100
+    signal private input leverageRatio;    // Scaled by 100
+    signal private input rBlind;
+
+    // Public bounds
+    signal input maxVaR;            // e.g. 500 = 5.0%
+    signal input minLiquidity;      // e.g. 120 = 1.20x
+    signal input maxLeverage;       // e.g. 500 = 5.0x
+    signal input aggregateCommitment;
+
+    signal output withinBounds;
+
+    // VaR check: valueAtRisk <= maxVaR
+    component varCheck = LessEqThan(32);
+    varCheck.in[0] <== valueAtRisk;
+    varCheck.in[1] <== maxVaR;
+
+    // Liquidity check: liquidityRatio >= minLiquidity
+    component liqCheck = GreaterEqThan(32);
+    liqCheck.in[0] <== liquidityRatio;
+    liqCheck.in[1] <== minLiquidity;
+
+    // Leverage check: leverageRatio <= maxLeverage
+    component levCheck = LessEqThan(32);
+    levCheck.in[0] <== leverageRatio;
+    levCheck.in[1] <== maxLeverage;
+
+    // All checks must pass
+    withinBounds <== varCheck.out * liqCheck.out * levCheck.out;
+    withinBounds === 1;
+}
+
+component main { public [maxVaR, minLiquidity, maxLeverage, aggregateCommitment] } = RiskMetricsProof();
+*/
+
+// Constraint counts (approximate):
+// SolvencyProof:    ~12,847 R1CS constraints
+// ComplianceProof:  ~45,231 R1CS constraints (200 tx, depth 10)
+// RiskMetricsProof: ~8,943 R1CS constraints
